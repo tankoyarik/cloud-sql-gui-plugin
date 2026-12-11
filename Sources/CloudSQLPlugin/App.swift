@@ -145,7 +145,6 @@ struct ManageView: View {
     @State private var selection: UUID?
     @State private var importResult: String?
     @State private var importDraft: ConnectionImport?
-    @State private var showingImport = false
 
     var body: some View {
         NavigationSplitView {
@@ -177,10 +176,10 @@ struct ManageView: View {
                 GeneralSettings()
             }
         }
-        .sheet(isPresented: $showingImport, onDismiss: { importDraft = nil }) {
-            if let importDraft {
-                ImportPreview(draft: importDraft).environmentObject(store)
-            }
+        // item-driven, so the sheet only exists once there's a draft to show
+        // (isPresented + `if let` could render an empty, undismissable sheet)
+        .sheet(item: $importDraft) { draft in
+            ImportPreview(draft: draft).environmentObject(store)
         }
         .alert("Import", isPresented: Binding(get: { importResult != nil }, set: { if !$0 { importResult = nil } })) {
             Button("OK") {}
@@ -206,7 +205,6 @@ struct ManageView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             importDraft = parseConnectionLines(try String(contentsOf: url, encoding: .utf8))
-            showingImport = true
         } catch {
             importResult = "Couldn't read \(url.lastPathComponent): \(error.localizedDescription)"
         }

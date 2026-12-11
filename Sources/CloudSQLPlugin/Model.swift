@@ -128,7 +128,8 @@ struct ImportIssue: Identifiable, Error {
     let message: String
 }
 
-struct ConnectionImport {
+struct ConnectionImport: Identifiable {
+    let id = UUID()   // lets the preview sheet be driven by `.sheet(item:)`
     var rows: [ImportRow] = []
     var issues: [ImportIssue] = []
 }
