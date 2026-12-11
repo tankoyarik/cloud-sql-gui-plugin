@@ -139,6 +139,16 @@ struct ImportPlan {
     var issues: [ImportIssue]
 }
 
+/// Why nothing in a file can be imported, or nil when the preview has at least one connection to offer.
+func importProblem(fileName: String, draft: ConnectionImport, plan: ImportPlan) -> String? {
+    guard plan.connections.isEmpty else { return nil }
+    let example = "Expected one connection per line, e.g.\ncloud-sql-proxy -g -p 5439 my-project:us-central1:my-db"
+    if plan.issues.isEmpty { return "“\(fileName)” contains no connections.\n\n\(example)" }
+    let shown = plan.issues.prefix(8).map { "Line \($0.id): \($0.message)" }
+    let more = plan.issues.count > shown.count ? "\n…and \(plan.issues.count - shown.count) more." : ""
+    return "Nothing in “\(fileName)” could be imported.\n\n" + shown.joined(separator: "\n") + more + "\n\n" + example
+}
+
 /// Reads a limited subset of proxy flags. Quoting is parsed as text and never evaluated.
 func parseConnectionLines(_ text: String) -> ConnectionImport {
     var result = ConnectionImport()

@@ -181,9 +181,10 @@ struct ManageView: View {
         .sheet(item: $importDraft) { draft in
             ImportPreview(draft: draft).environmentObject(store)
         }
-        .alert("Import", isPresented: Binding(get: { importResult != nil }, set: { if !$0 { importResult = nil } })) {
+        .alert("Can't import", isPresented: Binding(get: { importResult != nil }, set: { if !$0 { importResult = nil } }),
+               presenting: importResult) { _ in
             Button("OK") {}
-        } message: { Text(importResult ?? "") }
+        } message: { Text($0) }
         .safeAreaInset(edge: .top, spacing: 0) {
             if store.configNotice != nil || store.saveError != nil {
                 VStack(alignment: .leading, spacing: 5) {
@@ -203,10 +204,19 @@ struct ManageView: View {
         let panel = NSOpenPanel()
         panel.message = "Choose a text file with one cloud-sql-proxy connection per line"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        let text: String
         do {
-            importDraft = parseConnectionLines(try String(contentsOf: url, encoding: .utf8))
+            text = try String(contentsOf: url, encoding: .utf8)
         } catch {
-            importResult = "Couldn't read \(url.lastPathComponent): \(error.localizedDescription)"
+            importResult = "“\(url.lastPathComponent)” couldn't be read as a text file.\n\n\(error.localizedDescription)"
+            return
+        }
+        let draft = parseConnectionLines(text)
+        // Only open the preview when there is something to import; otherwise say why.
+        if let problem = importProblem(fileName: url.lastPathComponent, draft: draft, plan: store.planImport(draft)) {
+            importResult = problem
+        } else {
+            importDraft = draft
         }
     }
 

@@ -237,4 +237,17 @@ func checkFreshInstallAndImportPlan() {
 try checkImport()
 try await checkTakeoverCancellation()
 checkFreshInstallAndImportPlan()
+
+// import feedback: empty file, all-invalid file, and a usable file
+MainActor.assumeIsolated {
+    let store = Store(configFile: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID())/c.json"), proxyPath: "/nonexistent")
+    @MainActor func problem(_ text: String) -> String? {
+        let d = parseConnectionLines(text); return importProblem(fileName: "f.txt", draft: d, plan: store.planImport(d))
+    }
+    precondition(problem("")?.contains("contains no connections") == true)
+    precondition(problem("# only a comment\n\n")?.contains("contains no connections") == true)
+    let bad = problem("cloud-sql-proxy -p 1 notvalid\nhello world")
+    precondition(bad?.contains("Nothing in “f.txt” could be imported") == true && bad?.contains("Line 1:") == true && bad?.contains("Line 2:") == true, bad ?? "nil")
+    precondition(problem("cloud-sql-proxy -p 5439 my-project:us-central1:dev-db") == nil)
+}
 print("ok")
