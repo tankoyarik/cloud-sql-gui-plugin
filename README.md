@@ -5,7 +5,7 @@ The menu-bar icon shows how many databases are connected. Click it to switch eac
 
 ## Install
 
-Requirements: macOS 14+, Xcode Command Line Tools (`xcode-select --install`), and the proxy:
+Requirements: macOS 14+ and the proxy (building from source also needs `xcode-select --install`):
 
 ```bash
 gcloud components install cloud-sql-proxy   # or: brew install cloud-sql-proxy
@@ -14,11 +14,21 @@ gcloud auth application-default login       # unless you use the "-g" toggle or 
 
 The app starts with no connections; you add your own.
 
-**From a DMG:** download `CloudSQLPlugin.dmg` from the [latest release](https://github.com/tankoyarik/cloud-sql-gui-plugin/releases/latest) (or build it with `make dmg`), open it and drag the app to Applications. The app is not notarized, so the first time either right-click it and choose **Open**, or run:
+**One-line install** (recommended). It downloads the latest release with `curl`, so macOS doesn't show the "Apple could not verify…" prompt:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tankoyarik/cloud-sql-gui-plugin/main/install.sh | sh
+```
+
+Run the same command again to update.
+
+**From the DMG:** download `CloudSQLPlugin.dmg` from the [latest release](https://github.com/tankoyarik/cloud-sql-gui-plugin/releases/latest), open it and drag the app to Applications. The app isn't notarized, so a browser download shows *"Cloud SQL Plugin" Not Opened*. Click **Done**, then either run:
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/Cloud SQL Plugin.app"
 ```
+
+or open **System Settings → Privacy & Security** and click **Open Anyway**. (On macOS 15 and later, right-click → Open no longer skips this prompt.)
 
 **From source:**
 
