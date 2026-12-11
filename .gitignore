@@ -5,3 +5,4 @@ build/
 # Personal connection lists, configs, and credential files
 connections.txt
 /local/
+.secret
