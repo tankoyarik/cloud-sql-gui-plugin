@@ -257,4 +257,20 @@ let listening = parseListeningProxies(
     ps: " 1966 cloud-sql-proxy --auto-iam-authn -p 54329 my-project:europe-west1:analytics\n")
 precondition(listening.count == 1 && listening[54329] == ExternalProxy(pid: 1966, instance: "my-project:europe-west1:analytics"), "\(listening)")
 precondition(parseListeningProxies(lsof: "p5\nccloud-sql-proxy\nn127.0.0.1:5440\n", ps: "")[5440] == ExternalProxy(pid: 5, instance: nil))
+
+// outside proxies: only a verified match may be stopped, and only if nothing changed since confirmation
+do {
+    var target = DBConfig(); target.instance = "my-project:europe-west1:analytics"; target.port = 54329
+    let verified = ExternalProxy(pid: 1966, instance: "my-project:europe-west1:analytics")
+    let other = ExternalProxy(pid: 1966, instance: "my-project:europe-west1:prod-db")
+    let unknown = ExternalProxy(pid: 1966, instance: nil)
+    precondition(isVerifiedExternal(verified, for: target))
+    precondition(!isVerifiedExternal(other, for: target) && !isVerifiedExternal(unknown, for: target) && !isVerifiedExternal(nil, for: target))
+    precondition(mayStopExternal(confirmed: verified, current: [54329: verified], db: target))
+    precondition(!mayStopExternal(confirmed: other, current: [54329: other], db: target), "mismatched instance")
+    precondition(!mayStopExternal(confirmed: unknown, current: [54329: unknown], db: target), "unverified instance")
+    precondition(!mayStopExternal(confirmed: verified, current: [:], db: target), "listener gone")
+    precondition(!mayStopExternal(confirmed: verified, current: [54329: ExternalProxy(pid: 4242, instance: verified.instance)], db: target), "PID changed")
+    precondition(!mayStopExternal(confirmed: verified, current: [54329: other], db: target), "instance changed")
+}
 print("ok")

@@ -309,6 +309,34 @@ func parseListeningProxies(lsof: String, ps: String) -> [Int: ExternalProxy] {
     return result
 }
 
+/// Only a proxy serving the connection's own instance counts as "running outside the app".
+/// One whose instance can't be read, or that serves another database, is just "port in use".
+func isVerifiedExternal(_ proxy: ExternalProxy?, for db: DBConfig) -> Bool {
+    proxy != nil && proxy?.instance == db.instance
+}
+
+/// A stop goes ahead only if the listener on the port is still exactly the verified proxy the user confirmed
+/// (same PID, same instance). Guards against PID reuse and the port changing hands after confirmation.
+func mayStopExternal(confirmed: ExternalProxy, current: [Int: ExternalProxy], db: DBConfig) -> Bool {
+    isVerifiedExternal(confirmed, for: db) && current[db.port] == confirmed
+}
+
+/// Whether anything (any process, any user) is listening on a local TCP port: try to bind 127.0.0.1:port.
+func portIsListening(_ port: Int) -> Bool {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = in_port_t(UInt16(port).bigEndian)
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let bound = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    return bound != 0
+}
+
 /// cloud-sql-proxy processes of the current user listening on TCP ports, keyed by port.
 func listeningProxies() -> [Int: ExternalProxy] {
     func run(_ path: String, _ args: [String]) -> String {
@@ -429,17 +457,25 @@ final class Store: ObservableObject {
                 if let proxy = found[db.port], !ours.contains(proxy.pid) { matched[db.id] = proxy }
             }
             if matched != external { external = matched }
-            // a busy-port error is stale once the outside proxy is shown or gone
-            for id in matched.keys where failedBindPorts[id] != nil { failedBindPorts[id] = nil; status[id] = .stopped }
+            // A busy-port error is stale once the outside proxy is shown, or once nothing listens on the port any more.
+            for db in dbs where failedBindPorts[db.id] != nil && running[db.id] == nil {
+                if matched[db.id] != nil || found[db.port] == nil && !portIsListening(db.port) {
+                    failedBindPorts[db.id] = nil
+                    status[db.id] = .stopped
+                }
+            }
         }
     }
 
-    /// Stops a proxy that was started outside the app. Re-checks the PID first, so a reused PID is never signalled.
-    func stopExternal(_ db: DBConfig) {
-        guard let proxy = external[db.id] else { return }
+    /// Stops a verified outside proxy the user confirmed. Re-checks PID, port and instance right before signalling.
+    func stopExternal(_ db: DBConfig, confirmed proxy: ExternalProxy) {
         Task {
             let current = await Task.detached { listeningProxies() }.value
-            guard current[db.port]?.pid == proxy.pid else { refreshExternal(); return }
+            guard mayStopExternal(confirmed: proxy, current: current, db: db) else {
+                status[db.id] = .failed("The proxy on port \(db.port) changed since you confirmed, so nothing was stopped.")
+                refreshExternal()
+                return
+            }
             if kill(proxy.pid, SIGTERM) != 0 {
                 status[db.id] = .failed("Couldn't stop the outside proxy (PID \(proxy.pid)): \(String(cString: strerror(errno)))")
             }
@@ -499,7 +535,7 @@ final class Store: ObservableObject {
     func state(_ id: UUID) -> Status { status[id] ?? .stopped }
     var connectedCount: Int {
         status.values.filter { $0 == .ready }.count
-            + dbs.filter { db in external[db.id].map { $0.instance == nil || $0.instance == db.instance } == true }.count
+            + dbs.filter { isVerifiedExternal(external[$0.id], for: $0) }.count
     }
 
     func activeConnection(_ id: UUID) -> DBConfig? { running[id]?.config }

@@ -62,7 +62,7 @@ Supported flags are `-p/--port`, `-g/--gcloud-auth`, `-i/--auto-iam-authn`, `-c/
 
 If a connection fails because another connection managed by this app is using its port, the row offers to stop that named connection and retry.
 
-If a `cloud-sql-proxy` you started elsewhere (for example in Terminal) is listening on a connection's port, the row shows it as **Running outside the app** with its PID, in orange if it serves a different instance. Switch it off to stop that proxy. The app checks every 10 seconds and whenever the menu opens, and only ever stops your own `cloud-sql-proxy` processes. Anything else holding the port is left alone, so choose a different local port.
+If a `cloud-sql-proxy` you started elsewhere (for example in Terminal) serves a connection's own instance on its port, the row shows **Proxy running outside the app** with its PID. Switching it off asks for confirmation (instance, port, PID), then re-checks all three before stopping it. A proxy for another instance, or one whose instance can't be identified, is shown as **Port in use** and is never stopped by the app. External proxies aren't affected by **Disconnect all**. The app re-checks every 10 seconds, when the menu opens and after a busy-port error, and clears that error once the port is free.
 
 ## Where data lives
 

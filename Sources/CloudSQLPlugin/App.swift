@@ -95,22 +95,41 @@ struct DBRow: View {
     }
 
     /// Row for a proxy on this port that was started outside the app (e.g. in a terminal).
+    /// Only a verified match (same instance) shows as running and can be stopped, after confirmation.
     private func externalRow(_ proxy: ExternalProxy) -> some View {
-        let sameInstance = proxy.instance == nil || proxy.instance == db.instance
-        let detail = sameInstance
-            ? "Running outside the app · PID \(proxy.pid) · 127.0.0.1:\(db.port)"
-            : "Port \(db.port) is used by another proxy (\(proxy.instance ?? "")) · PID \(proxy.pid)"
+        let verified = isVerifiedExternal(proxy, for: db)
+        let detail = verified
+            ? "Proxy running outside the app · PID \(proxy.pid) · 127.0.0.1:\(db.port)"
+            : "Port \(db.port) in use by another proxy (\(proxy.instance ?? "unknown instance")) · PID \(proxy.pid)"
         return HStack(spacing: 8) {
-            Circle().fill(sameInstance ? Color.green : Color.orange).frame(width: 9, height: 9)
+            Circle().fill(verified ? Color.green : Color.orange).frame(width: 9, height: 9)
             VStack(alignment: .leading, spacing: 1) {
                 Text(db.name).fontWeight(.medium)
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
-            .help(detail + "\nSwitch off to stop that proxy.")
+            .help(verified ? detail + "\nSwitch off to stop it." : detail + "\nIt isn't this connection's proxy, so the app won't stop it.")
             Spacer()
-            Toggle("", isOn: Binding(get: { true }, set: { if !$0 { store.stopExternal(db) } }))
-                .toggleStyle(.switch).labelsHidden().controlSize(.small)
+            if verified {
+                Toggle("", isOn: Binding(get: { true }, set: { if !$0 { confirmStop(proxy) } }))
+                    .toggleStyle(.switch).labelsHidden().controlSize(.small)
+            }
         }
+    }
+
+    private func confirmStop(_ proxy: ExternalProxy) {
+        let alert = NSAlert()
+        alert.messageText = "Stop external proxy?"
+        alert.informativeText = """
+            Instance: \(proxy.instance ?? "")
+            Port: \(db.port)
+            PID: \(proxy.pid)
+
+            It was started outside Cloud SQL Plugin, for example in Terminal. Anything connected through it will be disconnected.
+            """
+        alert.addButton(withTitle: "Stop Proxy")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn { store.stopExternal(db, confirmed: proxy) }
     }
 
     @ViewBuilder private var ownRow: some View {
