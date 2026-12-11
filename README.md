@@ -1,4 +1,4 @@
-# Cloud SQL Plugin
+# Cloud SQL GUI Plugin
 
 A small macOS menu-bar app that runs one `cloud-sql-proxy` per database on a fixed local port.
 The menu-bar icon shows how many databases are connected. Click it to switch each one on or off, or to copy its connection URL.
