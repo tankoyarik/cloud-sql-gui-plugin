@@ -250,4 +250,11 @@ MainActor.assumeIsolated {
     precondition(bad?.contains("Nothing in “f.txt” could be imported") == true && bad?.contains("Line 1:") == true && bad?.contains("Line 2:") == true, bad ?? "nil")
     precondition(problem("cloud-sql-proxy -p 5439 my-project:us-central1:dev-db") == nil)
 }
+
+// outside proxies: lsof -Fpcn + ps parsing; only cloud-sql-proxy processes count
+let listening = parseListeningProxies(
+    lsof: "p1966\nccloud-sql-proxy\nf6\nn127.0.0.1:54329\np42\ncpostgres\nf5\nn*:5432\np77\ncloud-sql-proxy\n",
+    ps: " 1966 cloud-sql-proxy --auto-iam-authn -p 54329 my-project:europe-west1:analytics\n")
+precondition(listening.count == 1 && listening[54329] == ExternalProxy(pid: 1966, instance: "my-project:europe-west1:analytics"), "\(listening)")
+precondition(parseListeningProxies(lsof: "p5\nccloud-sql-proxy\nn127.0.0.1:5440\n", ps: "")[5440] == ExternalProxy(pid: 5, instance: nil))
 print("ok")

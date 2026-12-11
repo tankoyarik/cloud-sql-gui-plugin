@@ -277,6 +277,57 @@ enum Keychain {
     }
 }
 
+/// A cloud-sql-proxy listening on a port that this app didn't start (e.g. run from a terminal).
+struct ExternalProxy: Equatable, Sendable {
+    let pid: Int32
+    let instance: String?   // nil if its command line couldn't be read
+}
+
+/// Maps listening port -> cloud-sql-proxy, from `lsof -Fpcn` output and `ps -o pid=,command=` output.
+func parseListeningProxies(lsof: String, ps: String) -> [Int: ExternalProxy] {
+    var ports: [Int32: [Int]] = [:]
+    var pid: Int32?, isProxy = false
+    for line in lsof.split(separator: "\n") {
+        switch line.first {
+        case "p": pid = Int32(line.dropFirst()); isProxy = false
+        case "c": isProxy = line.dropFirst().hasPrefix("cloud-sql-proxy") || line.dropFirst().hasPrefix("cloud_sql_proxy")
+        case "n":
+            if isProxy, let pid, let colon = line.lastIndex(of: ":"), let port = Int(line[line.index(after: colon)...]) {
+                ports[pid, default: []].append(port)
+            }
+        default: break
+        }
+    }
+    var instances: [Int32: String] = [:]
+    for line in ps.split(separator: "\n") {
+        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard let first = parts.first, let pid = Int32(first) else { continue }
+        instances[pid] = parts.dropFirst().map(String.init).last { $0.range(of: DBConfig.instancePattern, options: .regularExpression) != nil }
+    }
+    var result: [Int: ExternalProxy] = [:]
+    for (pid, list) in ports { for port in list { result[port] = ExternalProxy(pid: pid, instance: instances[pid]) } }
+    return result
+}
+
+/// cloud-sql-proxy processes of the current user listening on TCP ports, keyed by port.
+func listeningProxies() -> [Int: ExternalProxy] {
+    func run(_ path: String, _ args: [String]) -> String {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        return out
+    }
+    let lsof = run("/usr/sbin/lsof", ["-nP", "-a", "-u", String(getuid()), "-iTCP", "-sTCP:LISTEN", "+c", "0", "-Fpcn"])
+    let pids = parseListeningProxies(lsof: lsof, ps: "").values.map { String($0.pid) }
+    guard !pids.isEmpty else { return [:] }
+    return parseListeningProxies(lsof: lsof, ps: run("/bin/ps", ["-o", "pid=,command=", "-p", pids.joined(separator: ",")]))
+}
+
 enum Status: Equatable {
     case stopped, starting, ready, stopping, failed(String)
 }
@@ -321,6 +372,9 @@ final class Store: ObservableObject {
     @Published var dbs: [DBConfig] = [] { didSet { save() } }
     @Published private(set) var status: [UUID: Status] = [:]
     @Published private(set) var saveError: String?
+    /// Proxies started outside the app that listen on a configured connection's port.
+    @Published private(set) var external: [UUID: ExternalProxy] = [:]
+    private var externalTimer: Timer?
     @Published var proxyPath: String { didSet { UserDefaults.standard.set(proxyPath, forKey: "proxyPath") } }
 
     private struct RunningProxy {
@@ -358,6 +412,43 @@ final class Store: ObservableObject {
             MainActor.assumeIsolated { self?.stopAll() }
         }
         for db in dbs where db.autoConnect { start(db) }
+        refreshExternal()
+        // ponytail: polls lsof every 10 s off the main thread; an event source (kqueue on ports) isn't worth it here.
+        externalTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshExternal() }
+        }
+    }
+
+    /// Re-scans for proxies started outside the app, in the background.
+    func refreshExternal() {
+        Task {
+            let found = await Task.detached { listeningProxies() }.value
+            let ours = Set(running.values.map { $0.process.processIdentifier })
+            var matched: [UUID: ExternalProxy] = [:]
+            for db in dbs where running[db.id] == nil {
+                if let proxy = found[db.port], !ours.contains(proxy.pid) { matched[db.id] = proxy }
+            }
+            if matched != external { external = matched }
+            // a busy-port error is stale once the outside proxy is shown or gone
+            for id in matched.keys where failedBindPorts[id] != nil { failedBindPorts[id] = nil; status[id] = .stopped }
+        }
+    }
+
+    /// Stops a proxy that was started outside the app. Re-checks the PID first, so a reused PID is never signalled.
+    func stopExternal(_ db: DBConfig) {
+        guard let proxy = external[db.id] else { return }
+        Task {
+            let current = await Task.detached { listeningProxies() }.value
+            guard current[db.port]?.pid == proxy.pid else { refreshExternal(); return }
+            if kill(proxy.pid, SIGTERM) != 0 {
+                status[db.id] = .failed("Couldn't stop the outside proxy (PID \(proxy.pid)): \(String(cString: strerror(errno)))")
+            }
+            for _ in 0..<30 {   // up to 3 s for it to exit
+                try? await Task.sleep(for: .milliseconds(100))
+                if kill(proxy.pid, 0) != 0 { break }
+            }
+            refreshExternal()
+        }
     }
 
     init(configFile: URL, proxyPath: String) {
@@ -406,7 +497,10 @@ final class Store: ObservableObject {
     }
 
     func state(_ id: UUID) -> Status { status[id] ?? .stopped }
-    var connectedCount: Int { status.values.filter { $0 == .ready }.count }
+    var connectedCount: Int {
+        status.values.filter { $0 == .ready }.count
+            + dbs.filter { db in external[db.id].map { $0.instance == nil || $0.instance == db.instance } == true }.count
+    }
 
     func activeConnection(_ id: UUID) -> DBConfig? { running[id]?.config }
 
@@ -593,6 +687,7 @@ final class Store: ObservableObject {
             let raw = proxy.output.failure
             if raw.localizedCaseInsensitiveContains("bind: address already in use") {
                 failedBindPorts[id] = proxy.config.port
+                refreshExternal()   // the port may be held by a proxy started outside the app
             }
             let nice = friendlyError(raw, port: proxy.config.port)
             status[id] = .failed(nice == raw ? raw : "\(nice)\n\nDetails: \(raw)")

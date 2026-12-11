@@ -76,6 +76,7 @@ struct MenuView: View {
         }
         .padding(12)
         .frame(width: 340)
+        .onAppear { store.refreshExternal() }
     }
 
     private var rows: some View {
@@ -90,6 +91,29 @@ struct DBRow: View {
     let db: DBConfig
 
     var body: some View {
+        if let outside = store.external[db.id] { externalRow(outside) } else { ownRow }
+    }
+
+    /// Row for a proxy on this port that was started outside the app (e.g. in a terminal).
+    private func externalRow(_ proxy: ExternalProxy) -> some View {
+        let sameInstance = proxy.instance == nil || proxy.instance == db.instance
+        let detail = sameInstance
+            ? "Running outside the app · PID \(proxy.pid) · 127.0.0.1:\(db.port)"
+            : "Port \(db.port) is used by another proxy (\(proxy.instance ?? "")) · PID \(proxy.pid)"
+        return HStack(spacing: 8) {
+            Circle().fill(sameInstance ? Color.green : Color.orange).frame(width: 9, height: 9)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(db.name).fontWeight(.medium)
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            .help(detail + "\nSwitch off to stop that proxy.")
+            Spacer()
+            Toggle("", isOn: Binding(get: { true }, set: { if !$0 { store.stopExternal(db) } }))
+                .toggleStyle(.switch).labelsHidden().controlSize(.small)
+        }
+    }
+
+    private var ownRow: some View {
         let st = store.state(db.id)
         let copyConfig = store.connectionForCopy(db)
         let detail = detail(st, active: store.activeConnection(db.id))
