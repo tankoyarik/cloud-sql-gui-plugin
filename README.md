@@ -82,6 +82,13 @@ After a rebuild, macOS may ask once to let the app read its Keychain items again
 ```bash
 make test   # check URLs, config loading, and proxy behavior using a local fake proxy
 make app    # builds build/Cloud SQL Plugin.app
+make release  # Developer ID signing + Apple notarization of build/CloudSQLPlugin.dmg
+```
+
+`make release` needs a "Developer ID Application" certificate in your keychain and a one-time notarytool profile:
+
+```bash
+xcrun notarytool store-credentials cloudsql-notary --apple-id <your Apple ID> --team-id <team id>
 ```
 
 Code: `Sources/CloudSQLPlugin/Model.swift` (config, Keychain, proxy processes) and `App.swift` (UI).
