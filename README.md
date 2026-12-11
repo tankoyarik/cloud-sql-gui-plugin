@@ -14,7 +14,7 @@ gcloud auth application-default login       # unless you use the "-g" toggle or 
 
 The app starts with no connections; you add your own.
 
-**From a DMG** (built with `make dmg`, or downloaded from Releases if one is published): open `CloudSQLPlugin.dmg` and drag the app to Applications. The app is not notarized, so the first time either right-click it and choose **Open**, or run:
+**From a DMG:** download `CloudSQLPlugin.dmg` from the [latest release](https://github.com/tankoyarik/cloud-sql-gui-plugin/releases/latest) (or build it with `make dmg`), open it and drag the app to Applications. The app is not notarized, so the first time either right-click it and choose **Open**, or run:
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/Cloud SQL Plugin.app"
