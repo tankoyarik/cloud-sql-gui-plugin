@@ -113,7 +113,7 @@ struct DBRow: View {
         }
     }
 
-    private var ownRow: some View {
+    @ViewBuilder private var ownRow: some View {
         let st = store.state(db.id)
         let copyConfig = store.connectionForCopy(db)
         let detail = detail(st, active: store.activeConnection(db.id))
