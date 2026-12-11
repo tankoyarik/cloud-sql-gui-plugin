@@ -117,42 +117,123 @@ func decodeConfigs(_ data: Data) throws -> [DBConfig] {
     }
 }
 
-/// Parses one connection per line, written as a cloud-sql-proxy command (the leading `cloud-sql-proxy` is optional):
-///   cloud-sql-proxy -g -p 5439 project:region:instance
-///   -i --port 54329 project:region:analytics
-/// Understands -g/--gcloud-auth, -i/--auto-iam-authn, -p/--port, -c/--credentials-file, --private-ip.
-/// The name is the instance part of the connection name. Blank lines and `#` comments are ignored;
-/// lines without a valid project:region:instance come back in `skipped`. A missing port comes back as 0.
-// ponytail: splits on whitespace, so a credentials-file path containing spaces won't parse.
-func parseConnectionLines(_ text: String) -> (configs: [DBConfig], skipped: [String]) {
-    var configs: [DBConfig] = [], skipped: [String] = []
-    for raw in text.split(whereSeparator: \.isNewline) {
+struct ImportRow: Identifiable {
+    let id: Int
+    var config: DBConfig
+    var requestedPort: Int?
+}
+
+struct ImportIssue: Identifiable, Error {
+    let id: Int
+    let message: String
+}
+
+struct ConnectionImport {
+    var rows: [ImportRow] = []
+    var issues: [ImportIssue] = []
+}
+
+struct ImportPlan {
+    var connections: [Int: DBConfig] = [:]
+    var issues: [ImportIssue]
+}
+
+/// Reads a limited subset of proxy flags. Quoting is parsed as text and never evaluated.
+func parseConnectionLines(_ text: String) -> ConnectionImport {
+    var result = ConnectionImport()
+    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    for (index, raw) in lines.enumerated() {
         let line = raw.trimmingCharacters(in: .whitespaces)
-        if line.isEmpty || line.hasPrefix("#") { continue }
-        var db = DBConfig()
-        db.port = 0
-        let tokens = line.split(whereSeparator: \.isWhitespace).map(String.init)
-        var i = 0
-        while i < tokens.count {
-            let t = tokens[i], next = i + 1 < tokens.count ? tokens[i + 1] : ""
-            switch t {
+        guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+        let number = index + 1
+        do {
+            result.rows.append(try parseConnectionLine(line, number: number))
+        } catch let issue as ImportIssue {
+            result.issues.append(issue)
+        } catch {
+            result.issues.append(ImportIssue(id: number, message: "Could not read the connection."))
+        }
+    }
+    return result
+}
+
+private func parseConnectionLine(_ line: String, number: Int) throws -> ImportRow {
+    func issue(_ message: String) -> ImportIssue { ImportIssue(id: number, message: message) }
+
+    var db = DBConfig()
+    var port: Int?
+    var tokens = try connectionTokens(line, issue: issue)[...]
+    if tokens.first == "cloud-sql-proxy" { tokens.removeFirst() }
+
+    while let token = tokens.popFirst() {
+        let flag = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let option = flag.first, !option.isEmpty else { throw issue("Unexpected empty argument.") }
+        switch option {
+        case "-p", "--port":
+            let value = flag.count == 2 ? String(flag[1]) : tokens.popFirst()
+            guard port == nil, let value, let parsed = Int(value), (1...65535).contains(parsed) else {
+                throw issue("Specify one port between 1 and 65535.")
+            }
+            port = parsed
+        case "-c", "--credentials-file":
+            let value = flag.count == 2 ? String(flag[1]) : tokens.popFirst()
+            guard db.credentialsFile.isEmpty, let value, !value.isEmpty, !value.hasPrefix("-") else {
+                throw issue("Specify one service-account key file path.")
+            }
+            db.credentialsFile = value
+        default:
+            switch token {
             case "-g", "--gcloud-auth": db.gcloudAuth = true
             case "-i", "--auto-iam-authn": db.iamAuth = true
             case "--private-ip": db.privateIP = true
-            case "-p", "--port": db.port = Int(next) ?? 0; i += 1
-            case "-c", "--credentials-file": db.credentialsFile = next; i += 1
+            case "--":
+                guard db.instance.isEmpty, tokens.count == 1, let instance = tokens.popFirst() else {
+                    throw issue("Specify exactly one instance.")
+                }
+                db.instance = instance
             default:
-                if t.hasPrefix("--port=") { db.port = Int(t.dropFirst(7)) ?? 0 }
-                else if t.hasPrefix("--credentials-file=") { db.credentialsFile = String(t.dropFirst(19)) }
-                else if t.range(of: DBConfig.instancePattern, options: .regularExpression) != nil { db.instance = t }
+                guard !token.hasPrefix("-") else { throw issue("Unsupported proxy option.") }
+                guard db.instance.isEmpty else { throw issue("Specify exactly one instance.") }
+                db.instance = token
             }
-            i += 1
         }
-        if db.instance.isEmpty { skipped.append(line); continue }
-        db.name = String(db.instance.split(separator: ":").last!)
-        configs.append(db)
     }
-    return (configs, skipped)
+    if let message = db.startupIssue { throw issue(message) }
+    db.name = db.instance.split(separator: ":").last.map(String.init) ?? db.instance
+    return ImportRow(id: number, config: db, requestedPort: port)
+}
+
+private func connectionTokens(_ line: String, issue: (String) -> ImportIssue) throws -> [String] {
+    var tokens: [String] = []
+    var token = ""
+    var quote: Character?
+    var escaping = false
+    var started = false
+    for character in line {
+        if escaping {
+            token.append(character)
+            escaping = false
+        } else if character == "\\" && quote != "'" {
+            escaping = true
+            started = true
+        } else if let delimiter = quote {
+            if character == delimiter { quote = nil }
+            else { token.append(character) }
+        } else if character == "'" || character == "\"" {
+            quote = character
+            started = true
+        } else if character.isWhitespace {
+            if started { tokens.append(token) }
+            token = ""
+            started = false
+        } else {
+            token.append(character)
+            started = true
+        }
+    }
+    guard quote == nil, !escaping else { throw issue("Close the quote or complete the escape.") }
+    if started { tokens.append(token) }
+    return tokens
 }
 
 /// Passwords live only in the login Keychain, one generic-password item per connection id.
@@ -183,30 +264,6 @@ enum Keychain {
         }
         return status == errSecSuccess
     }
-}
-
-/// Parses `lsof -Fpc` output ("p<pid>" then "c<command>" lines) into (pid, command) pairs.
-func parseLsof(_ out: String) -> [(pid: Int32, name: String)] {
-    var result: [(pid: Int32, name: String)] = [], pid: Int32?
-    for line in out.split(separator: "\n") {
-        if line.hasPrefix("p") { pid = Int32(line.dropFirst()) }
-        else if line.hasPrefix("c"), let pid { result.append((pid, String(line.dropFirst()))) }
-    }
-    return result
-}
-
-/// Processes listening on a TCP port.
-func portHolders(_ port: Int) -> [(pid: Int32, name: String)] {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-    p.arguments = ["-nP", "+c", "0", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpc"]
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = FileHandle.nullDevice
-    guard (try? p.run()) != nil else { return [] }
-    let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    p.waitUntilExit()
-    return parseLsof(out)
 }
 
 enum Status: Equatable {
@@ -263,6 +320,8 @@ final class Store: ObservableObject {
 
     // A normal quit stops the children. A crash can leave them running.
     private var running: [UUID: RunningProxy] = [:]
+    private var failedBindPorts: [UUID: Int] = [:]
+    private var pendingTakeovers: [UUID: Task<Void, Never>] = [:]
     private var sigterm: DispatchSourceSignal?
     private let configFile: URL
     private(set) var configNotice: String?
@@ -346,7 +405,8 @@ final class Store: ObservableObject {
 
     func start(_ db: DBConfig) {
         let id = db.id
-        guard running[id] == nil else { return }
+        guard running[id] == nil, pendingTakeovers[id] == nil else { return }
+        failedBindPorts[id] = nil
         if let issue = db.startupIssue {
             status[id] = .failed(issue)
             return
@@ -396,6 +456,8 @@ final class Store: ObservableObject {
     }
 
     func stop(_ id: UUID) {
+        pendingTakeovers.removeValue(forKey: id)?.cancel()
+        failedBindPorts[id] = nil
         guard let proxy = running[id] else { status[id] = .stopped; return }
         guard state(id) != .stopping else { return }
         status[id] = .stopping
@@ -403,66 +465,101 @@ final class Store: ObservableObject {
     }
 
     func stopAll() {
+        for id in Array(pendingTakeovers.keys) { stop(id) }
         let processes = running.values.map(\.process)
         for process in processes { process.terminate() }
         for process in processes { process.waitUntilExit() }
     }
 
-    /// Adds the connections found in `text` (see parseConnectionLines) and returns a summary for the user.
-    /// Skips ones already present (same instance and port); gives port-less ones the next free port from 5432.
-    func importConnections(_ text: String) -> String {
-        guard canEditConfig else { return "Connections can't be edited right now." }
-        let (found, skipped) = parseConnectionLines(text)
-        var all = dbs, added = 0, existing = 0
-        for var db in found {
-            if all.contains(where: { $0.instance == db.instance && (db.port == 0 || $0.port == db.port) }) { existing += 1; continue }
-            if db.port == 0 {
+    func planImport(_ draft: ConnectionImport) -> ImportPlan {
+        var plan = ImportPlan(issues: draft.issues)
+        var occupied = Set(dbs.map(\.port))
+        occupied.formUnion(running.values.map { $0.config.port })
+        let requested = Set(draft.rows.compactMap(\.requestedPort))
+        var instances = Set(dbs.map(\.instance))
+
+        for row in draft.rows {
+            var db = row.config
+            if let port = row.requestedPort {
+                guard !occupied.contains(port) else {
+                    plan.issues.append(ImportIssue(id: row.id, message: "Port \(port) is already assigned."))
+                    continue
+                }
+                db.port = port
+            } else {
+                guard !instances.contains(db.instance) else {
+                    plan.issues.append(ImportIssue(id: row.id, message: "Instance is already listed. Specify a distinct port to add it again."))
+                    continue
+                }
                 db.port = db.engine.defaultPort
-                while all.contains(where: { $0.port == db.port }) { db.port += 1 }
+                while occupied.contains(db.port) || requested.contains(db.port) { db.port += 1 }
             }
-            all.append(db)
-            added += 1
+            if let issue = db.startupIssue {
+                plan.issues.append(ImportIssue(id: row.id, message: issue))
+                continue
+            }
+            occupied.insert(db.port)
+            instances.insert(db.instance)
+            plan.connections[row.id] = db
         }
-        if added > 0 { dbs = all }   // one save
-        var msg = "Imported \(added) connection\(added == 1 ? "" : "s")."
-        if existing > 0 { msg += " \(existing) already existed." }
-        if !skipped.isEmpty { msg += "\n\nSkipped (no valid project:region:instance):\n" + skipped.joined(separator: "\n") }
-        if found.isEmpty && skipped.isEmpty { msg = "No connections found. Put one per line, e.g.\ncloud-sql-proxy -g -p 5439 project:region:instance" }
-        return msg
+        plan.issues.sort { $0.id < $1.id }
+        return plan
     }
 
-    /// Stops the cloud-sql-proxy holding db.port (one of ours or one started in a terminal), then connects.
-    /// Never stops anything that isn't a cloud-sql-proxy, e.g. a local Postgres.
+    func importConnections(_ draft: ConnectionImport) {
+        guard canEditConfig else { return }
+        let plan = planImport(draft)
+        let accepted = plan.connections.keys.sorted().compactMap { plan.connections[$0] }
+        if !accepted.isEmpty { dbs.append(contentsOf: accepted) }
+    }
+
+    func takeoverCandidate(for db: DBConfig) -> DBConfig? {
+        guard failedBindPorts[db.id] == db.port, db.startupIssue == nil,
+              let owner = running.values.first(where: { $0.config.port == db.port && state($0.config.id) == .ready })
+        else { return nil }
+        return owner.config
+    }
+
     func takeOverPort(_ db: DBConfig) {
-        let holders = portHolders(db.port)
-        if let other = holders.first(where: { !$0.name.hasPrefix("cloud-sql-proxy") && !$0.name.hasPrefix("cloud_sql_proxy") }) {
-            status[db.id] = .failed("Port \(db.port) is used by \(other.name) (pid \(other.pid)), which isn't a Cloud SQL proxy, so it was left alone. Pick another port.")
-            return
-        }
-        for holder in holders {
-            if let ours = running.first(where: { $0.value.process.processIdentifier == holder.pid })?.key { stop(ours) }
-            else { kill(holder.pid, SIGTERM) }
-        }
-        status[db.id] = .starting
-        Task {
-            // ponytail: lsof runs on the main actor (~tens of ms per call); fine for a 5 s wait.
-            for _ in 0..<50 {
-                if portHolders(db.port).isEmpty { break }
-                try? await Task.sleep(for: .milliseconds(100))
+        guard let owner = takeoverCandidate(for: db) else { return }
+        let id = db.id
+        failedBindPorts[id] = nil
+        stop(owner.id)
+        status[id] = .starting
+        pendingTakeovers[id] = Task { [weak self] in
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(5)
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.running[owner.id] == nil {
+                    self.pendingTakeovers[id] = nil
+                    guard let saved = self.dbs.first(where: { $0.id == id }) else { return }
+                    guard !saved.hasPendingChanges(from: db) else {
+                        self.status[id] = .failed("Connection settings changed. Connect again to use the new settings.")
+                        return
+                    }
+                    self.start(saved)
+                    return
+                }
+                if clock.now >= deadline {
+                    self.pendingTakeovers[id] = nil
+                    self.status[id] = .failed("The other proxy is still stopping. Try again after it disconnects.")
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(100)) }
+                catch { return }
             }
-            guard state(db.id) == .starting, running[db.id] == nil else { return }   // user switched it off meanwhile
-            start(db)
         }
     }
 
     func disconnectAll() {
-        for id in running.keys { stop(id) }
+        for id in Set(running.keys).union(pendingTakeovers.keys) { stop(id) }
     }
 
     func remove(_ id: UUID) {
         guard canEditConfig else { return }
-        if running[id] != nil { stop(id) }
-        else { status.removeValue(forKey: id) }
+        stop(id)
+        status.removeValue(forKey: id)
         dbs.removeAll { $0.id == id }
         if saveError == nil { Keychain.set(id.uuidString, "") }
     }
@@ -483,6 +580,9 @@ final class Store: ObservableObject {
         } else {
             proxy.output.finish()
             let raw = proxy.output.failure
+            if raw.localizedCaseInsensitiveContains("bind: address already in use") {
+                failedBindPorts[id] = proxy.config.port
+            }
             let nice = friendlyError(raw, port: proxy.config.port)
             status[id] = .failed(nice == raw ? raw : "\(nice)\n\nDetails: \(raw)")
         }

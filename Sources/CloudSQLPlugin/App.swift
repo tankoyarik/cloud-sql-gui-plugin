@@ -99,8 +99,8 @@ struct DBRow: View {
                 Text(db.name).fontWeight(.medium)
                 // failed messages are "advice\n\nDetails: raw": show the advice, full text in the tooltip
                 Text(detail.components(separatedBy: "\n\n")[0]).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                if case .failed(let msg) = st, msg.contains("already in use") {
-                    Button("Stop the other proxy and connect") { store.takeOverPort(db) }
+                if let owner = store.takeoverCandidate(for: db) {
+                    Button("Stop “\(owner.name)” and connect") { store.takeOverPort(db) }
                         .buttonStyle(.link).font(.caption)
                 }
             }
@@ -144,6 +144,8 @@ struct ManageView: View {
     @EnvironmentObject var store: Store
     @State private var selection: UUID?
     @State private var importResult: String?
+    @State private var importDraft: ConnectionImport?
+    @State private var showingImport = false
 
     var body: some View {
         NavigationSplitView {
@@ -175,6 +177,11 @@ struct ManageView: View {
                 GeneralSettings()
             }
         }
+        .sheet(isPresented: $showingImport, onDismiss: { importDraft = nil }) {
+            if let importDraft {
+                ImportPreview(draft: importDraft).environmentObject(store)
+            }
+        }
         .alert("Import", isPresented: Binding(get: { importResult != nil }, set: { if !$0 { importResult = nil } })) {
             Button("OK") {}
         } message: { Text(importResult ?? "") }
@@ -197,8 +204,12 @@ struct ManageView: View {
         let panel = NSOpenPanel()
         panel.message = "Choose a text file with one cloud-sql-proxy connection per line"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { importResult = store.importConnections(try String(contentsOf: url, encoding: .utf8)) }
-        catch { importResult = "Couldn't read \(url.lastPathComponent): \(error.localizedDescription)" }
+        do {
+            importDraft = parseConnectionLines(try String(contentsOf: url, encoding: .utf8))
+            showingImport = true
+        } catch {
+            importResult = "Couldn't read \(url.lastPathComponent): \(error.localizedDescription)"
+        }
     }
 
     private func add() {
@@ -207,6 +218,54 @@ struct ManageView: View {
         while store.dbs.contains(where: { $0.port == db.port }) { db.port += 1 }
         store.dbs.append(db)
         selection = db.id
+    }
+}
+
+struct ImportPreview: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    @State var draft: ConnectionImport
+
+    var body: some View {
+        let plan = store.planImport(draft)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Review connections").font(.headline)
+            if draft.rows.isEmpty && plan.issues.isEmpty {
+                Text("The file contains no connections.").foregroundStyle(.secondary)
+            }
+            List {
+                ForEach($draft.rows) { $row in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker(row.config.instance, selection: $row.config.engine) {
+                            ForEach(Engine.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        if let connection = plan.connections[row.id] {
+                            Text("Port \(connection.port) · \(connection.credentialSource.rawValue)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !plan.issues.isEmpty {
+                    Section("Skipped lines") {
+                        ForEach(plan.issues) { issue in
+                            Text("Line \(issue.id) · \(issue.message)")
+                        }
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Import \(plan.connections.count)") {
+                    store.importConnections(draft)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(plan.connections.isEmpty)
+            }
+        }
+        .padding()
+        .frame(minWidth: 520, minHeight: 320)
     }
 }
 

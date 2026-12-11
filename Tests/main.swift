@@ -131,29 +131,110 @@ func checkProxy() async throws {
 
 try await checkProxy()
 
-// line import
-let parsed = parseConnectionLines("""
-# comment
-cloud-sql-proxy -g -p 5439 my-project:us-central1:dev-db
+func checkImport() throws {
+    let parsed = parseConnectionLines("""
+    # comment
+    cloud-sql-proxy -g -p 5439 my-project:us-central1:dev-db
 
--i --port=54329 my-project:europe-west1:analytics
-cloud-sql-proxy -c /k.json my-project:europe-west1:prod-db
-cloud-sql-proxy -p 1 notvalid
-""")
-precondition(parsed.configs.count == 3, "\(parsed.configs)")
-let (dev, iam, prod) = (parsed.configs[0], parsed.configs[1], parsed.configs[2])
-precondition(dev.name == "dev-db" && dev.port == 5439 && dev.gcloudAuth)
-precondition(iam.name == "analytics" && iam.port == 54329 && iam.iamAuth && !iam.gcloudAuth)
-precondition(prod.port == 0 && prod.credentialsFile == "/k.json")
-precondition(parsed.skipped == ["cloud-sql-proxy -p 1 notvalid"], "\(parsed.skipped)")
+    -i --port=54329 my-project:europe-west1:analytics
+    cloud-sql-proxy -c "/Keys/Team Cloud SQL.json" my-project:europe-west1:prod-db
+    cloud-sql-proxy -p typo p:r:i
+    cloud-sql-proxy --port=0 p:r:i
+    cloud-sql-proxy --port=65536 p:r:i
+    cloud-sql-proxy --unsupported p:r:i
+    cloud-sql-proxy p:r:i p:r:two
+    cloud-sql-proxy -c "unclosed key p:r:i
+    cloud-sql-proxy -g -i p:r:i
+    cloud-sql-proxy -c -g p:r:i
+    """)
+    precondition(parsed.rows.map(\.id) == [2, 4, 5])
+    precondition(parsed.issues.map(\.id) == Array(6...13))
+    let (dev, iam, prod) = (parsed.rows[0], parsed.rows[1], parsed.rows[2])
+    precondition(dev.config.name == "dev-db" && dev.requestedPort == 5439 && dev.config.gcloudAuth)
+    precondition(iam.requestedPort == 54329 && iam.config.iamAuth)
+    precondition(prod.requestedPort == nil && prod.config.credentialsFile == "/Keys/Team Cloud SQL.json")
+}
 
-// lsof -Fpc parsing
-let holders = parseLsof("p10039\nccloud-sql-proxy\nf6\np42\ncpostgres\n")
-precondition(holders.count == 2 && holders[0].pid == 10039 && holders[0].name == "cloud-sql-proxy" && holders[1].name == "postgres")
+@MainActor
+func checkTakeoverCancellation() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fakeProxy = directory.appendingPathComponent("fake-proxy")
+    let releaseOwner = directory.appendingPathComponent("release-owner")
+    let targetStarted = directory.appendingPathComponent("target-started")
+    let script = #"""
+    #!/bin/sh
+    set -eu
+    cd "$(dirname "$0")"
+    for arg do instance="$arg"; done
+    if [ "$instance" = p:r:owner ]; then
+        trap '' TERM
+        printf 'The proxy is ready for new connections!\n'
+        attempts=0
+        until [ -f release-owner ]; do
+            attempts=$((attempts + 1))
+            [ "$attempts" -lt 150 ] || exit 2
+            /bin/sleep 0.02
+        done
+    elif [ -f release-owner ]; then
+        touch target-started
+    else
+        printf 'Error: bind: address already in use\n'
+        exit 1
+    fi
+    """#
+    try Data(script.utf8).write(to: fakeProxy)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeProxy.path)
+    let store = Store(configFile: directory.appendingPathComponent("connections.json"), proxyPath: fakeProxy.path)
+    let owner = DBConfig(name: "Owner", instance: "p:r:owner", port: 5433)
+    let target = DBConfig(name: "Target", instance: "p:r:target", port: owner.port)
+    store.dbs = [owner, target]
+    defer {
+        try? Data().write(to: releaseOwner)
+        store.stopAll()
+    }
+    store.start(owner)
+    try await waitFor("managed proxy") { store.state(owner.id) == .ready }
+    store.start(target)
+    try await waitFor("managed port conflict") { store.takeoverCandidate(for: target) == owner }
+    var edited = target
+    edited.port += 1
+    precondition(store.takeoverCandidate(for: edited) == nil)
 
-// a fresh install has no config file and must start with zero connections
-MainActor.assumeIsolated {
+    store.takeOverPort(target)
+    precondition(store.state(target.id) == .starting)
+    precondition(store.activeConnection(target.id) == nil)
+    store.disconnectAll()
+    precondition(store.state(target.id) == .stopped)
+    try Data().write(to: releaseOwner)
+    try await waitFor("managed proxy to stop") { store.state(owner.id) == .stopped }
+    try await Task.sleep(for: .milliseconds(250))
+    precondition(store.state(target.id) == .stopped)
+    precondition(!FileManager.default.fileExists(atPath: targetStarted.path))
+
+    try FileManager.default.removeItem(at: releaseOwner)
+    store.start(owner)
+    try await waitFor("restarted managed proxy") { store.state(owner.id) == .ready }
+    store.start(target)
+    try await waitFor("second managed conflict") { store.takeoverCandidate(for: target) == owner }
+    store.takeOverPort(target)
+    try Data().write(to: releaseOwner)
+    try await waitFor("successful takeover") { FileManager.default.fileExists(atPath: targetStarted.path) }
+}
+
+@MainActor
+func checkFreshInstallAndImportPlan() {
     let fresh = Store(configFile: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID())/connections.json"), proxyPath: "/nonexistent")
     precondition(fresh.dbs.isEmpty && fresh.configNotice == nil)
+    var draft = parseConnectionLines("p:r:one\n--port=3306 p:r:two\n--port=3306 p:r:three")
+    draft.rows[0].config.engine = .mysql
+    let plan = fresh.planImport(draft)
+    precondition(plan.connections[1]?.port == 3307 && plan.connections[2]?.port == 3306)
+    precondition(plan.issues.map(\.id) == [3])
 }
+
+try checkImport()
+try await checkTakeoverCancellation()
+checkFreshInstallAndImportPlan()
 print("ok")
