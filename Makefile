@@ -3,7 +3,7 @@ DMG := build/CloudSQLPlugin.dmg
 # For `make release`: first "Developer ID Application" certificate in your keychain, and a
 # notarytool credentials profile (see the release target). Override either on the command line.
 DEVELOPER_ID ?= $(shell security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
-NOTARY_PROFILE ?= cloudsql-notary
+NOTARY_PROFILE ?= cloudsqlproxy-gui-app
 
 # Universal binary (Apple Silicon + Intel). Two builds + lipo, because a one-step
 # universal `swift build` needs full Xcode, not just the Command Line Tools.
@@ -29,7 +29,7 @@ package:
 
 # Developer ID signing + Apple notarization, so the DMG opens without the Gatekeeper prompt.
 # One-time setup (asks for an app-specific password from appleid.apple.com and keeps it in your keychain):
-#   xcrun notarytool store-credentials cloudsql-notary --apple-id <your Apple ID> --team-id <team id>
+#   xcrun notarytool store-credentials cloudsqlproxy-gui-app --apple-id <your Apple ID> --team-id <team id>
 release: app
 	@test -n "$(DEVELOPER_ID)" || { echo "No 'Developer ID Application' certificate found in your keychain."; exit 1; }
 	@xcrun notarytool history --keychain-profile "$(NOTARY_PROFILE)" >/dev/null 2>&1 || { \

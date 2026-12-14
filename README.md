@@ -85,10 +85,12 @@ make app    # builds build/Cloud SQL Plugin.app
 make release  # Developer ID signing + Apple notarization of build/CloudSQLPlugin.dmg
 ```
 
+Or run `./create-dmg.sh`, which asks for **Dev** (ad-hoc signed, fast) or **Production** (signed, notarized and stapled); `./create-dmg.sh dev` / `./create-dmg.sh prod` skip the question.
+
 `make release` needs a Developer ID Application certificate in your keychain and a one-time notarytool profile. See [Apple’s notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 
 ```bash
-xcrun notarytool store-credentials cloudsql-notary --apple-id <your Apple ID> --team-id <team id>
+xcrun notarytool store-credentials cloudsqlproxy-gui-app --apple-id <your Apple ID> --team-id <team id>
 ```
 
 Code: `Sources/CloudSQLPlugin/Model.swift` (config, Keychain, proxy processes) and `App.swift` (UI).
